@@ -64,3 +64,7 @@ Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and open `good
 ## License
 
 GNU AGPLv3 © 2026 Pratwhou — see [LICENSE](LICENSE). Open-source contributions are welcome; derivative works and modified network services must remain open source under AGPLv3.
+
+### Optional Docker names
+
+Use `portwatch list --docker` or `portwatch find 5432 --docker` to append container names for matching published host endpoints. This runs read-only `docker ps` with a two-second timeout. Docker is optional; a missing CLI or unavailable daemon leaves the ordinary result unchanged.
