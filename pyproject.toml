@@ -7,7 +7,7 @@ name = "portwatch"
 version = "1.0.0"
 description = "Cross-platform zero-dependency CLI to inspect listening ports, kill stuck dev servers, find free ports, and wait for TCP readiness."
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.10"
 authors = [{ name = "Pratwhou" }]
 keywords = ["cli", "ports", "networking", "devtools", "devops", "cross-platform"]
@@ -15,7 +15,7 @@ classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: GNU Affero General Public License v3",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
