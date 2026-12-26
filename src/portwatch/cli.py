@@ -7,6 +7,7 @@ import sys
 from typing import Sequence
 
 from . import __version__
+from .docker import annotate_docker
 from .models import PortEntry
 from .net import find_free_ports, parse_port_spec, parse_target, wait_for_port
 from .platform_probe import kill_pid, list_listening_ports
@@ -57,11 +58,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="List listening TCP/UDP ports")
     p_list.add_argument("--proto", choices=("tcp", "udp", "all"), default="all")
     p_list.add_argument("--public-only", action="store_true", help="Show only wildcard (0.0.0.0 / ::) binds")
+    p_list.add_argument("--docker", action="store_true", help="Annotate published Docker ports when available")
     p_list.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_find = sub.add_parser("find", help="Find processes listening on specific port(s) or range")
     p_find.add_argument("spec", help="Port, comma list, or range (e.g. 3000, 3000,5173, 8000-8010)")
     p_find.add_argument("--proto", choices=("tcp", "udp", "all"), default="all")
+    p_find.add_argument("--docker", action="store_true", help="Annotate published Docker ports when available")
     p_find.add_argument("--json", action="store_true")
 
     p_free = sub.add_parser("free", help="Find available local TCP port(s)")
@@ -103,6 +106,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "list":
             entries = list_listening_ports(proto=args.proto)
+            if args.docker:
+                entries = annotate_docker(entries)
             if args.public_only:
                 entries = [e for e in entries if e.is_public_bind]
             if args.json:
@@ -114,6 +119,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "find":
             wanted = set(parse_port_spec(args.spec))
             entries = [e for e in list_listening_ports(proto=args.proto) if e.port in wanted]
+            if args.docker:
+                entries = annotate_docker(entries)
             if args.json:
                 print(json.dumps([e.to_dict() for e in entries], indent=2))
             else:
