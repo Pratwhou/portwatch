@@ -38,6 +38,10 @@ pytest -v
 portwatch list
 portwatch list --proto tcp --public-only --json
 
+# Refresh the table every second and mark newly opened (+) and closed (-) ports.
+# Press Ctrl+C to stop. Terminals without cursor support print changed snapshots.
+portwatch list --watch --interval 1
+
 # Check specific ports or ranges
 portwatch find 3000
 portwatch find 3000,5173,8000-8010

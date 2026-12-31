@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import sys
-from typing import Sequence
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import replace
+from time import sleep
+from typing import Iterator, Sequence
 
 from . import __version__
 from .docker import annotate_docker
@@ -22,7 +28,7 @@ def _color(code: str, text: str) -> str:
     return f"\033[{code}m{text}\033[0m" if _use_color() else text
 
 
-def _format_table(entries: list[PortEntry]) -> str:
+def _format_table(entries: list[PortEntry], *, color: bool = True, watch: bool = False) -> str:
     if not entries:
         return "No listening ports found."
     rows = [
@@ -36,15 +42,185 @@ def _format_table(entries: list[PortEntry]) -> str:
         for e in entries
     ]
     headers = ("PROTO", "ADDRESS", "PID", "PROCESS", "BIND")
-    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(5)]
-    lines = ["  ".join(headers[i].ljust(widths[i]) for i in range(5))]
+    if watch:
+        # Process names have terminal-dependent display widths. Keep them
+        # last so that the meaning and alignment of other cells is stable.
+        headers = ("PROTO", "ADDRESS", "PID", "BIND", "PROCESS")
+        rows = [(proto, address, pid, bind, name) for proto, address, pid, name, bind in rows]
+    bind_index = 3 if watch else 4
+    width = _display_width if watch else len
+    widths = [max(width(headers[i]), *(width(row[i]) for row in rows)) for i in range(5)]
+
+    def padded(value: str, column: int) -> str:
+        if watch and column == 4:
+            return value
+        return value + " " * (widths[column] - width(value))
+
+    lines = ["  ".join(padded(headers[i], i) for i in range(5))]
     lines.append("  ".join("-" * w for w in widths))
-    for r in rows:
-        bind = _color("33", r[4].ljust(widths[4])) if r[4] == "PUBLIC" else _color("32", r[4].ljust(widths[4]))
-        lines.append(
-            f"{r[0].ljust(widths[0])}  {r[1].ljust(widths[1])}  {r[2].ljust(widths[2])}  {r[3].ljust(widths[3])}  {bind}"
-        )
+    for row in rows:
+        cells = [padded(value, i) for i, value in enumerate(row)]
+        if color:
+            cells[bind_index] = _color("33" if row[bind_index] == "PUBLIC" else "32", cells[bind_index])
+        lines.append("  ".join(cells))
     return "\n".join(lines)
+
+
+def _list_entries(proto: str, public_only: bool, docker: bool) -> list[PortEntry]:
+    entries = list_listening_ports(proto=proto)
+    if docker:
+        entries = annotate_docker(entries)
+    return [entry for entry in entries if entry.is_public_bind] if public_only else entries
+
+
+@contextmanager
+def _windows_redraw() -> Iterator[bool]:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    mode = wintypes.DWORD()
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdout.fileno())
+    except (OSError, ValueError):
+        yield False
+        return
+    if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+        yield False
+        return
+    enable_processed_output = 0x0001
+    enable_virtual_terminal_processing = 0x0004
+    wanted = mode.value | enable_processed_output | enable_virtual_terminal_processing
+    if wanted == mode.value:
+        yield True
+        return
+    changed = False
+    try:
+        changed = bool(kernel.SetConsoleMode(handle, wanted))
+        yield changed
+    finally:
+        if changed:
+            kernel.SetConsoleMode(handle, mode.value)
+
+
+def _can_redraw() -> bool:
+    if not sys.stdout.isatty():
+        return False
+    if os.name == "nt":
+        return True
+    terminal = os.environ.get("TERM")
+    if not terminal or terminal == "dumb":
+        return False
+    try:
+        import curses
+    except ImportError:
+        return False
+
+    try:
+        curses.setupterm(terminal, sys.stdout.fileno())
+        home = curses.tigetstr("home")
+        erase = curses.tigetstr("ed")
+    except (curses.error, OSError, ValueError):
+        return False
+
+    # The watch renderer uses these ANSI controls. Ignore terminfo padding
+    # annotations when comparing capabilities, and fall back for other controls.
+    return home == b"\033[H" and erase is not None and re.sub(rb"\$<[^>]+>", b"", erase) == b"\033[J"
+
+
+@contextmanager
+def _redraw_mode() -> Iterator[bool]:
+    if not _can_redraw():
+        yield False
+    elif os.name == "nt":
+        with _windows_redraw() as redraw:
+            yield redraw
+    else:
+        yield True
+
+
+def _output_size() -> os.terminal_size | None:
+    try:
+        return os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, ValueError):
+        return None
+
+
+def _display_width(line: str, *, conservative: bool = False) -> int:
+    # Overestimate ambiguous-width characters so a redraw cannot wrap in a
+    # terminal configured to display those characters at double width.
+    wide = {"A", "F", "W"} if conservative else {"F", "W"}
+    width = 0
+    last_cell = 0
+    last_base = ""
+    for character in line:
+        if not conservative and "\U0001F3FB" <= character <= "\U0001F3FF" and last_base:
+            if ("\U0001F300" <= last_base <= "\U0001FAFF" or last_base in "☝⛹✊✋✌✍"):
+                if last_cell == 1:
+                    width += 1
+                    last_cell = 2
+                last_base = ""
+                continue
+        if character == "\uFE0F":
+            if last_cell == 1:
+                width += 1
+                last_cell = 2
+        elif unicodedata.category(character) not in {"Mn", "Me"}:
+            last_base = character
+            last_cell = 2 if unicodedata.east_asian_width(character) in wide else 1
+            width += last_cell
+    return width
+
+
+def _watch_entry(entry: PortEntry) -> PortEntry:
+    def printable(value: str) -> str:
+        text = "".join(character if character.isprintable() else ascii(character)[1:-1] for character in value)
+        encoding = sys.stdout.encoding
+        return text.encode(encoding, "backslashreplace").decode(encoding) if encoding else text
+
+    return replace(entry, process_name=printable(entry.process_name), local_address=printable(entry.local_address))
+
+
+def _watch_ports(proto: str, public_only: bool, interval: float, docker: bool) -> int:
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("--interval must be a positive finite number")
+    previous = None
+    was_redrawing = False
+    try:
+        with _redraw_mode() as interactive:
+            while True:
+                entries = _list_entries(proto, public_only, docker)
+                diff = compute_diff(previous, entries) if previous is not None else None
+                lines = [_format_table([_watch_entry(entry) for entry in entries], color=interactive, watch=True)]
+                if diff is not None:
+                    for sign, color, changed in (("+", "32", diff.opened), ("-", "31", diff.closed)):
+                        for value in changed:
+                            entry = _watch_entry(value)
+                            address = f"{entry.protocol.upper()} {entry.local_address}:{entry.port}"
+                            row = f"{sign} {address} ({entry.process_name}, PID {entry.pid})"
+                            lines.append(_color(color, row) if interactive else row)
+                frame = "\n".join(lines)
+                plain = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+                viewport = _output_size() if interactive else None
+                redraw = viewport is not None and len(plain.splitlines()) < viewport.lines and all(
+                    _display_width(line, conservative=True) < viewport.columns
+                    for line in plain.splitlines()
+                )
+                if redraw:
+                    print("\033[H\033[J" + frame, flush=True)
+                elif previous is None or was_redrawing or diff is not None and not diff.is_empty():
+                    print(plain, flush=True)
+                was_redrawing = redraw
+                previous = entries
+                try:
+                    sleep(interval)
+                except OverflowError as error:
+                    raise ValueError("--interval exceeds the supported sleep duration") from error
+    except KeyboardInterrupt:
+        return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,7 +235,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--proto", choices=("tcp", "udp", "all"), default="all")
     p_list.add_argument("--public-only", action="store_true", help="Show only wildcard (0.0.0.0 / ::) binds")
     p_list.add_argument("--docker", action="store_true", help="Annotate published Docker ports when available")
-    p_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    display = p_list.add_mutually_exclusive_group()
+    display.add_argument("--json", action="store_true", help="Emit JSON output")
+    display.add_argument("--watch", action="store_true", help="Refresh the table and show opened and closed ports")
+    p_list.add_argument("--interval", type=float, help="Watch refresh interval in seconds (default: 2)")
 
     p_find = sub.add_parser("find", help="Find processes listening on specific port(s) or range")
     p_find.add_argument("spec", help="Port, comma list, or range (e.g. 3000, 3000,5173, 8000-8010)")
@@ -105,11 +284,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "list":
-            entries = list_listening_ports(proto=args.proto)
-            if args.docker:
-                entries = annotate_docker(entries)
-            if args.public_only:
-                entries = [e for e in entries if e.is_public_bind]
+            if args.watch:
+                interval = 2.0 if args.interval is None else args.interval
+                return _watch_ports(args.proto, args.public_only, interval, args.docker)
+            if args.interval is not None:
+                raise ValueError("--interval requires --watch")
+            entries = _list_entries(args.proto, args.public_only, args.docker)
             if args.json:
                 print(json.dumps([e.to_dict() for e in entries], indent=2))
             else:
